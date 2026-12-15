@@ -1,10 +1,11 @@
-from datetime import date
+from datetime import date, timedelta
+from unittest.mock import patch
 
 from django.contrib.auth.models import User
 from django.test import TestCase
 
 from .models import CycleProfile, PeriodLog
-from .services import build_calendar_for_user, calculate_cycle_dashboard
+from .services import build_calendar_for_user, build_dashboard_for_user, calculate_cycle_dashboard
 
 
 class CycleCalendarLogicTests(TestCase):
@@ -102,3 +103,86 @@ class CycleCalendarLogicTests(TestCase):
 
         self.assertEqual(dashboard["cycle_day"], 7)
         self.assertEqual(dashboard["phase"]["key"], "menstrual")
+
+
+class PeriodCorrectionTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="period-correction")
+        CycleProfile.objects.create(user=self.user, cycle_length_days=28, period_length_days=5)
+
+    def log(self, start, end=None):
+        return PeriodLog.objects.create(user=self.user, start_date=start, end_date=end)
+
+    def menstrual_days(self, start, count):
+        end = start + timedelta(days=count)
+        return [
+            (day["date"], day["source"])
+            for year in range(start.year, end.year + 1)
+            for day in build_calendar_for_user(self.user, year)["days"]
+            if start.isoformat() <= day["date"] < end.isoformat()
+            and day["phase"] == "menstrual"
+        ]
+
+    def test_saved_correction_removes_both_estimated_edges(self):
+        self.log(date(2026, 11, 12))
+        period = self.log(date(2026, 12, 10), date(2026, 12, 15))
+        period.start_date = date(2026, 12, 12)
+        period.save()
+        self.assertEqual(self.menstrual_days(date(2026, 12, 9), 10), [
+            (f"2026-12-{day}", "logged") for day in range(12, 16)
+        ])
+        self.assertEqual(self.menstrual_days(date(2027, 1, 7), 8), [
+            (date(2027, 1, day).isoformat(), "estimated") for day in range(9, 14)
+        ])
+
+    def test_five_day_delay_replaces_whole_predicted_window(self):
+        self.log(date(2025, 11, 12))
+        self.log(date(2025, 12, 15), date(2025, 12, 19))
+        self.assertEqual(self.menstrual_days(date(2025, 12, 10), 11), [
+            (f"2025-12-{day}", "logged") for day in range(15, 20)
+        ])
+
+    def test_delayed_start_only_across_month_keeps_usual_duration(self):
+        self.log(date(2025, 1, 2))
+        self.log(date(2025, 2, 1))
+        self.assertEqual(self.menstrual_days(date(2025, 1, 30), 8), [
+            ("2025-02-01", "logged"),
+            *[(f"2025-02-0{day}", "estimated") for day in range(2, 6)],
+        ])
+
+    def test_january_confirmation_replaces_december_prediction(self):
+        self.log(date(2024, 12, 2))
+        self.log(date(2025, 1, 2), date(2025, 1, 2))
+        self.assertEqual(self.menstrual_days(date(2024, 12, 30), 9),
+                         [("2025-01-02", "logged")])
+
+    def test_skipped_cycle_keeps_intervening_window_and_real_history(self):
+        self.log(date(2025, 1, 1), date(2025, 1, 2))
+        self.log(date(2025, 2, 28))
+        self.log(date(2025, 3, 25))
+        self.assertEqual(self.menstrual_days(date(2025, 1, 1), 2),
+                         [("2025-01-01", "logged"), ("2025-01-02", "logged")])
+        self.assertEqual(len(self.menstrual_days(date(2025, 1, 29), 5)), 5)
+        self.assertEqual(self.menstrual_days(date(2025, 2, 26), 2), [])
+        self.assertEqual(self.menstrual_days(date(2025, 3, 25), 1),
+                         [("2025-03-25", "logged")])
+
+    def test_distant_confirmation_preserves_unrelated_estimate(self):
+        self.log(date(2025, 1, 1))
+        self.log(date(2025, 2, 16))
+        self.assertEqual(len(self.menstrual_days(date(2025, 1, 29), 5)), 5)
+
+    def test_dashboard_and_calendar_agree_after_short_end_and_next_cycle(self):
+        self.log(date(2025, 1, 1), date(2025, 1, 3))
+        for day, expected in [(4, "follicular"), (29, "menstrual")]:
+            today = date(2025, 1, day)
+            with patch("cycle_tracking.services.timezone.localdate", return_value=today):
+                dashboard = build_dashboard_for_user(self.user)
+            self.assertEqual(dashboard["phase"]["key"], expected)
+            self.assertEqual(bool(self.menstrual_days(today, 1)), expected == "menstrual")
+
+    def test_dashboard_honors_extended_logged_range(self):
+        self.log(date(2025, 1, 1), date(2025, 1, 8))
+        with patch("cycle_tracking.services.timezone.localdate", return_value=date(2025, 1, 8)):
+            self.assertEqual(build_dashboard_for_user(self.user)["phase"]["key"], "menstrual")
+        self.assertEqual(self.menstrual_days(date(2025, 1, 8), 2), [("2025-01-08", "logged")])
