@@ -34,6 +34,8 @@ class CycleDashboardData(TypedDict):
 def get_cycle_phase(
     cycle_day: int,
     period_length: int = DEFAULT_PERIOD_LENGTH,
+    *,
+    recorded_menstrual: bool | None = None,
 ) -> PhaseDetails:
     """
     Return an estimated cycle phase.
@@ -45,7 +47,10 @@ def get_cycle_phase(
     if period_length < 1 or period_length > 10:
         raise ValueError("Period length must be between 1 and 10 days.")
 
-    if cycle_day <= period_length:
+    # An explicit end overrides the usual duration only in the recorded cycle.
+    if recorded_menstrual is None:
+        recorded_menstrual = cycle_day <= period_length
+    if recorded_menstrual:
         return {
             "key": "menstrual",
             "name": "Menstrual Phase",
@@ -84,6 +89,7 @@ def calculate_cycle_dashboard(
     cycle_length: int = DEFAULT_CYCLE_LENGTH,
     period_length: int = DEFAULT_PERIOD_LENGTH,
     today: date | None = None,
+    last_period_end_date: date | None = None,
 ) -> CycleDashboardData:
     """
     Pure math: given a start date and a cycle length, work out where the
@@ -118,10 +124,18 @@ def calculate_cycle_dashboard(
     days_until_next_period = max(0, (next_period_date - current_date).days)
     days_until_ovulation = (estimated_ovulation_date - current_date).days
 
+    recorded_menstrual = None
+    if last_period_end_date is not None and (
+        completed_cycles == 0 or current_date <= last_period_end_date
+    ):
+        recorded_menstrual = current_date <= last_period_end_date
+
     return {
         "cycle_day": cycle_day,
         "cycle_length": cycle_length,
-        "phase": get_cycle_phase(cycle_day, period_length),
+        "phase": get_cycle_phase(
+            cycle_day, period_length, recorded_menstrual=recorded_menstrual
+        ),
         "current_cycle_start_date": current_cycle_start_date,
         "next_period_date": next_period_date,
         "estimated_ovulation_date": estimated_ovulation_date,
@@ -175,6 +189,7 @@ def build_dashboard_for_user(user) -> dict:
 
     dashboard = calculate_cycle_dashboard(
         last_period_start_date=latest_log.start_date,
+        last_period_end_date=latest_log.end_date,
         cycle_length=cycle_profile.cycle_length_days,
         period_length=cycle_profile.period_length_days,
     )
@@ -218,6 +233,7 @@ def _build_day_entry(
     cycle_length: int,
     period_length: int,
     today: date,
+    next_start: date | None = None,
 ) -> CalendarDay:
     """
     Figure out one single day's phase. governing_log is whichever
@@ -259,8 +275,27 @@ def _build_day_entry(
     # governs this stretch, same "elapsed days % cycle_length" idea
     # calculate_cycle_dashboard uses for "today".
     elapsed_days = (day - governing_log.start_date).days
-    cycle_day = (elapsed_days % cycle_length) + 1
-    phase = get_cycle_phase(cycle_day, period_length)
+    completed_cycles, offset = divmod(elapsed_days, cycle_length)
+    if completed_cycles and offset < period_length and next_start is not None:
+        # Match only the nearest predicted start to a delayed confirmation.
+        # Keep intervening skipped cycles and ambiguous halfway ties intact.
+        predicted_start = day - timedelta(days=offset)
+        delay = (next_start - predicted_start).days
+        if 2 * delay < cycle_length:
+            # The estimate was superseded. No other phase was confirmed.
+            return {
+                "date": day.isoformat(),
+                "phase": None,
+                "source": "none",
+                "is_today": day == today,
+            }
+
+    # Logged days returned above. After an explicit end the rest of that
+    # cycle must not fall back to the profile's usual bleeding duration.
+    ended = completed_cycles == 0 and governing_log.end_date is not None
+    phase = get_cycle_phase(
+        offset + 1, period_length, recorded_menstrual=False if ended else None
+    )
 
     return {
         "date": day.isoformat(),
@@ -316,7 +351,8 @@ def build_calendar_for_user(user, year: int) -> dict:
 
         days.append(
             _build_day_entry(
-                current, governing_log, cycle_length, period_length, today
+                current, governing_log, cycle_length, period_length, today,
+                next_start=logs[log_index].start_date if log_index < len(logs) else None,
             )
         )
         current += timedelta(days=1)
